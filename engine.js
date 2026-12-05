@@ -281,6 +281,52 @@ var SwiftTimetable = (() => {
     }
     return count;
   }
+  // Reconcile legacy drafts without reimporting, editing allocations, or erasing evidence.
+  // A changed location requires the exact recorded column mapping and matching saved layout.
+  function reconcileExistingImport(w,teachers,palette,sites=[],columnMappings={}){
+    const result=w?.importResult,stats={accepted:0,sourceChecks:0};
+    if(!result||w.published||!palette||!Object.keys(palette).length)return stats;
+    const sameLocation=(a,b)=>['delivery','roomId','offsiteLocationId'].every(k=>(a[k]??null)===(b[k]??null));
+    const mappingFor=(c,l)=>{
+      const column=columnNumber(c.source?.from),key=layoutKey(result.layout);
+      if(!key||!column||!DAYS.includes(c.day))return false;
+      const m=(columnMappings[key]||[]).find(m=>validMapping(m)&&m.day===c.day&&m.column===column&&sameLocation(m,l));
+      if(!m)return false;
+      const expected='Confirmed source column '+column+' ('+c.day+') → '+(m.roomId||m.offsiteLocationId)+'. Reuse only on matching header layout.';
+      return result.review.some(r=>r.candidateId===c.id&&r.code==='ROOM_MAPPING'&&w.reviewResolutions[r.id]?.reason===expected);
+    };
+    const eligible=result.candidates.filter(c=>{
+      const linked=w.lessons.filter(l=>l.sourceCandidateId===c.id);
+      if(linked.length!==1||w.dispositions[c.id])return false;
+      const l=linked[0];
+      if(l.status!=='unresolved'||l.approved||l.date<result.weekStart||l.date>dateAt(result.weekStart,4)||result.holidays?.includes(l.date))return false;
+      if(l.startMinutes<480||l.endMinutes>1320||l.startMinutes%30||l.endMinutes%30)return false;
+      if(!sameLocation(c,l)&&!mappingFor(c,l))return false;
+      if(l.delivery==='external'&&!sites.some(s=>s.id===l.offsiteLocationId))return false;
+      if(isIbc(l.label)&&l.delivery!=='external')return false;
+      // Preserve source classifications, even where an O.L. marker retains a physical room.
+      if(!!l.online!==!!c.online||!!l.ignored!==!!c.ignored||(l.activity??null)!==(c.activity??null))return false;
+      if(l.type==='group'&&c.groupCode&&l.groupId!=='group:'+c.groupCode)return false;
+      const rule=colourRule(c.sourceColour,l,palette);
+      if(rule?.type==='Assigned'&&teachers.filter(t=>norm(t.name).toLowerCase()===norm(rule.name).toLowerCase()).length!==1)return false;
+      return true;
+    });
+    const filtered={...w,importResult:{...result,candidates:eligible}};
+    stats.accepted=acceptCleanImport(filtered,teachers,palette);
+    // Only the confirmed decorative colours in their documented locations.
+    // These are pre-grid cells, never lesson slots. Retain all other source checks.
+    for(const r of result.review){
+      if(r.candidateId||r.code!=='PRE_START_ROW_REVIEW'||norm(w.reviewResolutions[r.id]?.reason)||!r.raw||text(r.raw)||norm(r.raw.note)||norm(r.raw.formula))continue;
+      const col=columnNumber(r.address),row=Number(String(r.address||'').match(/\d+$/)?.[0]);
+      if(!col||row!==result.layout?.clockStartRow+1)continue;
+      const c=result.layout.cols?.find(x=>x.col===col-1);
+      const key=layoutKey(result.layout),m=(columnMappings[key]||[]).find(x=>validMapping(x)&&x.column===col&&(!c||x.day===c.day));
+      const location=m||((c&&ROOM_IDS.includes('room-'+c.room))?{delivery:'onsite',roomId:'room-'+c.room}:null);
+      if(!location||colourRule(r.raw.colour,location,palette)?.type!=='Artifact')continue;
+      w.reviewResolutions[r.id]={reason:'Academy-confirmed blank decoration in its scoped source column, before the first teaching slot. Source retained.'};stats.sourceChecks++;
+    }
+    return stats;
+  }
   function pendingCorrectionPlan(w){
     const result=w?.importResult;if(!result||w.published)return [];
     const rows=result.candidates.flatMap(c=>{if(w.dispositions[c.id])return [];const linked=w.lessons.filter(l=>l.sourceCandidateId===c.id);if(linked.length!==1)return [];const l=linked[0];if(l.approved||l.status!=='unresolved'||l.date!==c.date||l.startMinutes!==c.startMinutes||l.endMinutes!==c.endMinutes||l.label!==(c.label||'(unclassified)')||l.type!==c.type)return [];return [{c,l}];});
@@ -405,6 +451,6 @@ var SwiftTimetable = (() => {
     for(const r of result.review)if(!annotationReviewCode(r.code)&&!norm(reviewResolutions[r.id]?.reason))add('UNRESOLVED_SOURCE_REVIEW',{reviewId:r.id,address:r.address});
     v.publishable=v.issues.every(i=>i.severity!=='error');return v;
   }
-  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,isIbc,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
+  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,isIbc,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=SwiftTimetable;
