@@ -327,6 +327,53 @@ var SwiftTimetable = (() => {
     }
     return stats;
   }
+  // Match current source evidence to the old import; never invent lengths from
+  // the sparse list of unmapped cells or replace existing/previously excluded rows.
+  function recoverMissingSourcePlan(w,fresh,teachers,palette,sites=[]){
+    const old=w?.importResult;
+    if(!old||w.published||!fresh||!palette||old.sourceId!==fresh.sourceId||old.sheet!==fresh.sheet||old.weekStart!==fresh.weekStart||!layoutKey(old.layout)||layoutKey(old.layout)!==layoutKey(fresh.layout))return [];
+    const open=old.review.filter(r=>!r.candidateId&&r.code==='UNMAPPED_SOURCE_CELL'&&!norm(w.reviewResolutions[r.id]?.reason));
+    const rowNo=a=>Number(String(a||'').match(/\d+$/)?.[0]),sameCell=(a,b)=>['text','colour','formula','note'].every(k=>String(a?.[k]??'')===String(b?.[k]??''));
+    const range=c=>({col:columnNumber(c.source?.from),start:rowNo(c.source?.from),end:rowNo(c.source?.to)});
+    const used=old.candidates.map(range),out=[];
+    for(const c of fresh.candidates){
+      if(!validDate(c.date)||c.date<old.weekStart||c.date>dateAt(old.weekStart,4)||w.holidays.includes(c.date)||old.holidays?.includes(c.date)||fresh.holidays?.includes(c.date)||c.flags?.some(k=>!annotationReviewCode(k)))continue;
+      if(!validTime(c)||c.startMinutes<480||c.endMinutes>1320||c.startMinutes%30||c.endMinutes%30||!['onsite','online','external'].includes(c.delivery))continue;
+      const cr=range(c);
+      if(!cr.col||!cr.start||!cr.end||used.some(r=>r.col===cr.col&&r.start<=cr.end&&r.end>=cr.start))continue;
+      const cells=c.source?.cells;
+      if(!Array.isArray(cells)||!cells.length)continue;
+      const matched=open.filter(r=>columnNumber(r.address)===cr.col&&rowNo(r.address)>=cr.start&&rowNo(r.address)<=cr.end);
+      if(!matched.length||matched.some(r=>!cells.some(x=>x.address===r.address&&sameCell(x,r.raw))))continue;
+      // Refuse to import text absent from the old evidence. Blank continuations
+      // can be read from the current source, not guessed from sparse review rows.
+      if(cells.some(x=>(text(x)||norm(x.note))&&!matched.some(r=>r.address===x.address&&sameCell(x,r.raw))))continue;
+      if(w.lessons.some(l=>l.sourceRecovery?.candidateId===c.id||l.date===c.date&&intersects(l,c)&&norm(l.label).toUpperCase()===norm(c.label).toUpperCase()))continue;
+      const rule=colourRule(c.sourceColour,c,palette);
+      if(!rule||!['Assigned','Activity','Occupancy'].includes(rule.type)||!norm(c.label))continue;
+      const matches=teachers.filter(t=>norm(t.name).toLowerCase()===norm(rule.name).toLowerCase());
+      if(rule.type==='Assigned'&&(matches.length>1||(!matches.length&&(!rule.teacherId||teachers.some(t=>t.id===rule.teacherId)))))continue;
+      const teacher=rule.type==='Assigned'?(matches[0]||{id:rule.teacherId,name:rule.name,colour:c.sourceColour,contract:null}):null;
+      // Reuse a single existing generic Offsite registry entry where the parser
+      // identified the dedicated offsite lane; never guess an actual site.
+      let location=c.offsiteLocationId||null;
+      if(location==='Offsite'&&!sites.some(s=>s.id===location)){
+        const names=sites.filter(s=>norm(s.name).toLowerCase()==='offsite');
+        if(names.length===1)location=names[0].id;
+      }
+      const site=c.delivery==='external'?(sites.find(s=>s.id===location)||{id:location,name:c.offsiteLocationId}):null;
+      if(c.delivery==='external'&&!norm(site?.id))continue;
+      const l={id:'preview',sourceCandidateId:c.id,date:c.date,label:c.label,type:c.type,groupId:c.groupCode?'group:'+c.groupCode:null,teacherId:teacher?.id||null,delivery:c.delivery,roomId:c.roomId||null,offsiteLocationId:site?.id||null,startMinutes:c.startMinutes,endMinutes:c.endMinutes,status:'unresolved',approved:false,online:!!c.online,ignored:!!c.ignored,activity:c.activity||null,notes:[...(c.annotations||[]).map(a=>a.text),...cells.filter(a=>a.note).map(a=>a.address+': '+a.note)].join('\n')};
+      const temp={lessons:[l],importResult:{candidates:[c],review:[]},dispositions:{},reviewResolutions:{},holidays:[]};
+      if(acceptCleanImport(temp,teacher?[teacher]:[],palette)!==1)continue;
+      delete l.sourceCandidateId;delete l.id;
+      // Immutable original import remains intact. Full fresh source evidence is
+      // retained on the recovered lesson and in the revision ledger.
+      l.sourceRecovery={candidateId:c.id,source:JSON.parse(JSON.stringify(c.source)),reviewIds:matched.map(r=>r.id)};
+      out.push({lesson:l,teacher,site,reviewIds:matched.map(r=>r.id)});
+    }
+    return out;
+  }
   function pendingCorrectionPlan(w){
     const result=w?.importResult;if(!result||w.published)return [];
     const rows=result.candidates.flatMap(c=>{if(w.dispositions[c.id])return [];const linked=w.lessons.filter(l=>l.sourceCandidateId===c.id);if(linked.length!==1)return [];const l=linked[0];if(l.approved||l.status!=='unresolved'||l.date!==c.date||l.startMinutes!==c.startMinutes||l.endMinutes!==c.endMinutes||l.label!==(c.label||'(unclassified)')||l.type!==c.type)return [];return [{c,l}];});
@@ -451,6 +498,6 @@ var SwiftTimetable = (() => {
     for(const r of result.review)if(!annotationReviewCode(r.code)&&!norm(reviewResolutions[r.id]?.reason))add('UNRESOLVED_SOURCE_REVIEW',{reviewId:r.id,address:r.address});
     v.publishable=v.issues.every(i=>i.severity!=='error');return v;
   }
-  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,isIbc,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
+  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,isIbc,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=SwiftTimetable;
