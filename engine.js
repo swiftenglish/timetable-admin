@@ -18,6 +18,7 @@ var SwiftSourceRules = (() => {
   function isClassCode_(cell) {
     const s = String(cell || '').trim().replace(/\s+/g, ' ').toUpperCase();
     if (!s) return false;
+    if (/^(?:LT|LEVEL TEST)$/.test(s)) return true;
     if (/^[1-9]\d{2}(?=$|[\s+.-])/.test(s)) return true;
     if (/^(?:[ABC][12]|K\d{1,2})\+?(?=$|[\s.-])/.test(s)) return true;
     return CLASS_PREFIXES.some(prefix => s === prefix || (s.startsWith(prefix) && /^[\s+.-]/.test(s.slice(prefix.length))));
@@ -60,6 +61,8 @@ var SwiftTimetable = (() => {
   const rules = SwiftSourceRules;
   const isIbc = rules.isIbc;
   const isExamReminder = s => /^(?:exam|examen)\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/i.test(norm(s));
+  const isLevelTest=s=>/^(?:LT|LEVEL TEST)$/i.test(norm(s));
+  const levelTestReason='Academy-confirmed LT means Level Test: teaching activity. Source retained.';
   function classify(s) {
     s=norm(s); let m=s.match(/^([ABC][12]\s*\+?|K\d+|KET|PET|FCE|CAE|CPE|IELTS|TOEFL|MOVERS|STARTERS|FLYERS)\s*(TRA\s*)?(\d+(?:\.\d+)?)$/i);
     if(m) return {type:'group',groupCode:m[3],groupKey:`${m[1].replace(/\s/g,'').toUpperCase()}${m[2]?' TRA':''} ${m[3]}`};
@@ -67,7 +70,7 @@ var SwiftTimetable = (() => {
     if(m) return {type:'individual',classSizeCode:m[1],individualLabel:m[2]||null};
     // An exam date inside a coloured block is a reminder, not a new lesson.
     if(/^(?:exam|examen)\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/i.test(s))return null;
-    if(isIbc(s)||/^(?:DOM\b|DOM\.|PRE\s*TEST|EXAM)\b/i.test(s))return {type:'activity'};
+    if(isLevelTest(s)||isIbc(s)||/^(?:DOM\b|DOM\.|PRE\s*TEST|EXAM)\b/i.test(s))return {type:'activity'};
     return null;
   }
   const a1 = (r,c) => {let n=c+1,s='';while(n){n--;s=String.fromCharCode(65+n%26)+s;n=Math.floor(n/26);}return s+(r+1);};
@@ -297,7 +300,8 @@ var SwiftTimetable = (() => {
       else if(['Activity','Occupancy'].includes(rule.type)){if(l.teacherId||!teacherOptional(l))continue;}
       else continue;
       // Do not auto-accept a manually altered time/date/label or teacher allocation.
-      if(l.date!==c.date||l.startMinutes!==c.startMinutes||l.endMinutes!==c.endMinutes||l.label!==(c.label||'(unclassified)')||l.type!==c.type)continue;
+      const correctedLevelTest=c.type==='unknown'&&isLevelTest(c.label)&&l.type==='activity'&&w.importResult.review.some(r=>r.candidateId===c.id&&r.code==='UNCLASSIFIED'&&w.reviewResolutions[r.id]?.reason===levelTestReason);
+      if(l.date!==c.date||l.startMinutes!==c.startMinutes||l.endMinutes!==c.endMinutes||l.label!==(c.label||'(unclassified)')||l.type!==c.type&&!correctedLevelTest)continue;
       l.approved=true;l.status='scheduled';w.dispositions[c.id]={action:'accepted',reason:'Automatically accepted: verified source classification and location; no unresolved candidate flags.'};count++;
     }
     return count;
@@ -436,6 +440,7 @@ var SwiftTimetable = (() => {
     const mapped=({c,l})=>sameLocation(c,l)||result.review.some(r=>r.candidateId===c.id&&r.code==='ROOM_MAPPING'&&w.reviewResolutions[r.id]?.reason);
     const blank=c=>!norm(c.label)&&!(c.annotations||[]).length&&Array.isArray(c.source?.cells)&&c.source.cells.length>0&&c.source.cells.every(x=>colour(x)===norm(c.sourceColour).toLowerCase()&&!text(x)&&!norm(x.note)&&!norm(x.formula));
     for(const row of rows){const {c,l}=row;
+      if(c.type==='unknown'&&isLevelTest(c.label)&&mapped(row)&&c.flags?.includes('UNCLASSIFIED')&&result.review.some(r=>r.candidateId===c.id&&r.code==='UNCLASSIFIED'&&!norm(w.reviewResolutions[r.id]?.reason))){plan.push({...row,kind:'levelTest'});continue;}
       if(mapped(row)&&!l.teacherId&&!norm(l.notes)&&blank(c)&&colourRule(c.sourceColour,l)?.type==='Artifact'){plan.push({...row,kind:'artifact'});continue;}
       if(isIbc(c.label)&&mapped(row)&&l.delivery!=='external'){plan.push({...row,kind:'ibc'});continue;}
       if(isExamReminder(c.label)&&mapped(row)&&l.delivery&&(!l.teacherId||c.teacherId===l.teacherId||!!c.teacherLabel)){
@@ -453,11 +458,13 @@ var SwiftTimetable = (() => {
         const reason=kind==='artifact'?scopedArtifactReason:'Exam date reminder attached to contiguous same-colour source lesson; evidence retained.';
         if(kind==='reminder'){previous.l.endMinutes=l.endMinutes;previous.l.notes=[previous.l.notes,l.label,l.notes].filter(Boolean).join('\n');}
         w.lessons=w.lessons.filter(x=>x.id!==l.id);w.dispositions[c.id]={action:'excluded',reason};resolve(c.id,null,reason);
+      }else if(kind==='levelTest'){
+        l.type='activity';resolve(c.id,['UNCLASSIFIED'],levelTestReason);
       }else if(kind==='ibc'){
         if(!sites.some(s=>s.id==='IBC'))sites.push({id:'IBC',name:'IBC'});
         Object.assign(l,{delivery:'external',roomId:null,offsiteLocationId:'IBC'});resolve(c.id,['ROOM_MAPPING'],'IBC prefix always denotes an offsite lesson.');
       }else resolve(c.id,['CLOSING_BOUNDARY'],'Source grid ends at the valid 22:00 boundary.');
-      counts[kind]++;
+      counts[kind]=(counts[kind]||0)+1;
     }return counts;
   }
   const intersects=(a,b)=>a.date===b.date&&a.startMinutes<b.endMinutes&&b.startMinutes<a.endMinutes;
