@@ -1,8 +1,34 @@
-/* Pages-only authenticated RPC transport. Tokens remain in this tab's memory. */
+/* Pages-only authenticated RPC transport. A short-lived session survives reloads of this history entry. */
 (()=>{
   const api=String(globalThis.SWIFT_PAGES_API||'');
   const redirect='https://swiftenglish.github.io/timetable-admin/auth.html';
-  let session=null,waiting=null,everSignedIn=false;
+  const sessionKey='swiftTimetableSessionV1';
+  const validSession=s=>!!(s&&typeof s.token==='string'&&/^[a-f0-9]{64}$/.test(s.token)&&Number.isFinite(s.expires)&&s.expires>Date.now()+1000);
+  // Limit persistence to this navigation entry rather than origin-wide localStorage
+  // or sessionStorage: other Swift apps use the same GitHub Pages origin.
+  // Restored tokens are still validated by the server before any RPC.
+  function rememberSession(value){
+    try{
+      const current=history.state;
+      const next=current&&typeof current==='object'&&!Array.isArray(current)?{...current}:{};
+      if(value)next[sessionKey]={api,token:value.token,expires:value.expires};
+      else delete next[sessionKey];
+      history.replaceState(next,'');
+    }catch(_){} // Storage restrictions must not prevent memory-only sign-in.
+  }
+  function restoreSession(){
+    try{
+      const saved=history.state?.[sessionKey];
+      if(saved&&saved.api===api&&validSession(saved))return {token:saved.token,expires:saved.expires};
+      if(saved)rememberSession(null);
+    }catch(_){}
+    return null;
+  }
+  let session=restoreSession(),waiting=null,everSignedIn=!!session;
+  function forgetSession(token){
+    if(session?.token!==token)return;
+    session=null;rememberSession(null);
+  }
   const random=()=>b64(crypto.getRandomValues(new Uint8Array(32)));
   const b64=bytes=>btoa(String.fromCharCode(...bytes)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
   function configured(){return /^https:\/\/script\.google\.com\/macros\/s\/AKfy[A-Za-z0-9_-]+\/exec$/.test(api);}
@@ -18,7 +44,8 @@
     return body.result;
   }
   function ensureSession(){
-    if(session&&session.expires>Date.now()+1000)return Promise.resolve(session);
+    if(validSession(session))return Promise.resolve(session);
+    if(session)forgetSession(session.token);
     if(waiting)return waiting;
     waiting=new Promise((resolve,reject)=>{
       const screen=document.createElement('div');screen.id='pagesLogin';screen.style.cssText='position:fixed;inset:0;z-index:10001;background:#f4f6f8;color:#203449;display:grid;place-items:center;padding:24px';
@@ -56,8 +83,8 @@
               try{
                 const result=await send('login',{code,verifier,nonce});
                 if(finished||loginAttempt!==attempt)return;
-                if(!result||!(/^[a-f0-9]{64}$/.test(result.token))||!Number.isFinite(result.expires)||result.expires<=Date.now())throw Error('Invalid sign-in response.');
-                session=result;everSignedIn=true;finish(null,result);
+                if(!validSession(result))throw Error('Invalid sign-in response.');
+                session=result;rememberSession(result);everSignedIn=true;finish(null,result);
               }catch(e){if(!finished&&loginAttempt===attempt)fail(e.message);}
             };
             const query=new URLSearchParams({client_id:cfg.clientId,redirect_uri:redirect,response_type:'code',scope:'openid email',state,nonce,code_challenge:challenge,code_challenge_method:'S256',access_type:'online',prompt:'select_account'});
@@ -76,12 +103,14 @@
       // A server-confirmed authentication failure occurs BEFORE any operation;
       // only that failure may be retried after reauthentication.
       if(e.code!=='AUTH_REQUIRED')throw e;
-      session=null;const renewed=await ensureSession();
-      return send('rpc',{token:renewed.token,method,args});
+      forgetSession(authenticated.token);
+      const renewed=await ensureSession();
+      try{return await send('rpc',{token:renewed.token,method,args});}
+      catch(retryError){if(retryError.code==='AUTH_REQUIRED')forgetSession(renewed.token);throw retryError;}
     }
   };
   globalThis.SWIFT_SIGNOUT=async()=>{
-    const old=session;session=null;
+    const old=session;session=null;rememberSession(null);
     try{if(old)await send('logout',{token:old.token});}catch(_){}
     location.reload();
   };
