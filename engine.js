@@ -151,6 +151,26 @@ var SwiftTimetable = (() => {
     return next&&!next.room?next.col+1:null;
   }
   function columnNumber(address){const m=/^([A-Z]+)\d*$/.exec(String(address||''));return m?[...m[1]].reduce((n,c)=>n*26+c.charCodeAt(0)-64,0):0;}
+  // A repeated room heading is only disambiguated when exactly one copy
+  // bears the correct date and every other copy has an empty date cell.
+  // Keep the raw layout signature and the other columns' evidence intact.
+  function datedDuplicateRooms(grid,l,weekStart){
+    const preferred=new Set(),groups=new Map();
+    if(!Array.isArray(grid)||!l?.cols||!validDate(weekStart))return preferred;
+    for(const c of l.cols){
+      if(!DAYS.includes(c.day)||!ROOM_IDS.includes('room-'+c.room))continue;
+      const key=c.day+':'+c.room;
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(c);
+    }
+    for(const rows of groups.values()){
+      if(rows.length<2)continue;
+      const expected=Number(dateAt(weekStart,DAYS.indexOf(rows[0].day)).slice(-2));
+      const dated=rows.filter(c=>/^\d{1,2}$/.test(text(cell(grid,l.headerRow-1,c.col)))&&Number(text(cell(grid,l.headerRow-1,c.col)))===expected);
+      if(dated.length===1&&rows.every(c=>c===dated[0]||!text(cell(grid,l.headerRow-1,c.col))))preferred.add(dated[0].col);
+    }
+    return preferred;
+  }
   function validMapping(m){return !!m&&DAYS.includes(m.day)&&Number.isInteger(m.column)&&m.column>0&&m.column<=500&&((m.delivery==='onsite'&&ROOM_IDS.includes(m.roomId)&&!m.offsiteLocationId)||(m.delivery==='external'&&!m.roomId&&typeof m.offsiteLocationId==='string'&&m.offsiteLocationId.trim().length>0&&m.offsiteLocationId.length<=200));}
   // Academy policy: annotation text is informational, regardless of wording.
   // Legacy flags remain in immutable evidence but are not outstanding reviews.
@@ -164,6 +184,7 @@ var SwiftTimetable = (() => {
     // Explicit, reviewed mapping of source columns (one-based) to offsite sites.
     // An unnumbered or duplicate heading alone does not establish an offsite location.
     const cols=l.cols.map(c=>({...c}));
+    const preferredRooms=datedDuplicateRooms(grid,l,weekStart);
     const friday12=fridayRoom12Column(l);
     if(friday12!==null)cols.find(c=>c.col===friday12-1).room='12';
     const mappings=options.offsiteColumns||{};
@@ -210,7 +231,7 @@ var SwiftTimetable = (() => {
     for(const column of cols){
       const {col,day,room,offsiteLocationId}=column, date=dateAt(weekStart,DAYS.indexOf(day));
       const duplicate=room&&cols.filter(c=>c.day===day&&c.room===room&&!c.offsiteLocationId).length>1;
-      const mappedRoom=Boolean(!offsiteLocationId&&room&&ROOM_IDS.includes(`room-${room}`)&&!duplicate);
+      const mappedRoom=Boolean(!offsiteLocationId&&room&&ROOM_IDS.includes(`room-${room}`)&&(!duplicate||(preferredRooms.has(col)&&l.cols.some(c=>c.col===col&&c.room===room&&c.day===day))));
       const marker=cell(grid,l.clockStartRow,col);
       if(active(marker)&&!(holidayDays.has(day)&&colour(marker)==='#ff0000'&&(!text(marker)||/^[FESTIVO]$/.test(text(marker))||/^(?:FESTIVO|FESTIVA|NO\s*LECTIVO|VACACIONES|HOLIDAY|CLOSED|CIERRE|PUENTE)$/i.test(text(marker)))))review.push({code:'PRE_START_ROW_REVIEW',address:a1(l.clockStartRow,col),raw:{...marker}});
       for(let r=startRow;r<=lastRow;){
@@ -329,6 +350,39 @@ var SwiftTimetable = (() => {
   }
   // Match current source evidence to the old import; never invent lengths from
   // the sparse list of unmapped cells or replace existing/previously excluded rows.
+  // Repair only the original, untouched, unresolved records for which the
+  // current source proves an unambiguous dated room. Never replace evidence,
+  // guess a room from position, or alter a published/manual allocation.
+  function repairDatedRoomPlan(w,fresh,grid,teachers=[]){
+    const old=w?.importResult;
+    if(!old||w.published||!fresh||old.sourceId!==fresh.sourceId||old.sheet!==fresh.sheet||old.weekStart!==fresh.weekStart||!layoutKey(old.layout)||layoutKey(old.layout)!==layoutKey(fresh.layout))return [];
+    const preferred=datedDuplicateRooms(grid,fresh.layout,fresh.weekStart),out=[];
+    const same=(a,b)=>['address','text','colour','formula','note'].every(k=>String(a?.[k]??'')===String(b?.[k]??''));
+    for(const c of old.candidates){
+      if(!c.flags?.includes('ROOM_MAPPING')||c.delivery||c.roomId||c.offsiteLocationId||w.dispositions[c.id])continue;
+      const col=columnNumber(c.source?.from)-1,heading=fresh.layout.cols.find(x=>x.col===col&&x.day===c.day);
+      if(!preferred.has(col)||!heading||heading.room!==c.roomLabel)continue;
+      const matches=fresh.candidates.filter(x=>x.id===c.id);
+      if(matches.length!==1)continue;
+      const f=matches[0],roomId='room-'+heading.room;
+      if(f.delivery!=='onsite'||f.roomId!==roomId||f.offsiteLocationId||f.flags?.includes('ROOM_MAPPING'))continue;
+      if(['date','day','label','type','startMinutes','endMinutes','sourceColour','teacherId','teacherLabel','groupCode','activity','online','ignored'].some(k=>(c[k]??null)!==(f[k]??null)))continue;
+      if(c.source.from!==f.source?.from||c.source.to!==f.source?.to||!Array.isArray(c.source.cells)||!c.source.cells.length||c.source.cells.length!==f.source?.cells?.length||!c.source.cells.every((v,i)=>same(v,f.source.cells[i])))continue;
+      const linked=w.lessons.filter(l=>l.sourceCandidateId===c.id);
+      if(linked.length!==1)continue;
+      const l=linked[0];
+      if(l.approved||l.status!=='unresolved'||l.delivery||l.roomId||l.offsiteLocationId||l.date!==c.date||l.startMinutes!==c.startMinutes||l.endMinutes!==c.endMinutes||l.label!==(c.label||'(unclassified)')||l.type!==c.type||!!l.online!==!!c.online||!!l.ignored!==!!c.ignored||(l.activity??null)!==(c.activity??null)||(l.groupId??null)!==(c.groupCode?'group:'+c.groupCode:null))continue;
+      const names=teachers.filter(t=>norm(t.name).toLowerCase()===norm(c.teacherLabel).toLowerCase());
+      if(c.teacherId?(names.length!==1||l.teacherId!==names[0].id):!!l.teacherId)continue;
+      const notes=[...(c.annotations||[]).map(a=>a.text),...c.source.cells.filter(a=>a.note).map(a=>a.address+': '+a.note)].join('\n');
+      if(String(l.notes||'')!==notes)continue;
+      const reviewIds=old.review.filter(r=>r.candidateId===c.id&&r.code==='ROOM_MAPPING').map(r=>r.id);
+      if(!reviewIds.length||reviewIds.some(id=>norm(w.reviewResolutions[id]?.reason)))continue;
+      if(w.lessons.some(x=>x.id!==l.id&&x.date===l.date&&x.delivery==='onsite'&&x.roomId===roomId&&x.status!=='cancelled'&&intersects(x,l))||out.some(x=>x.roomId===roomId&&x.date===l.date&&intersects(x,l)))continue;
+      out.push({lessonId:l.id,candidateId:c.id,roomId,date:l.date,startMinutes:l.startMinutes,endMinutes:l.endMinutes,reviewIds,reason:'Verified dated source column '+(col+1)+' ('+c.day+') → '+roomId+'. Original cells matched; undated duplicate heading retained in source evidence.'});
+    }
+    return out;
+  }
   function recoverMissingSourcePlan(w,fresh,teachers,palette,sites=[]){
     const old=w?.importResult;
     if(!old||w.published||!fresh||!palette||old.sourceId!==fresh.sourceId||old.sheet!==fresh.sheet||old.weekStart!==fresh.weekStart||!layoutKey(old.layout)||layoutKey(old.layout)!==layoutKey(fresh.layout))return [];
@@ -498,6 +552,6 @@ var SwiftTimetable = (() => {
     for(const r of result.review)if(!annotationReviewCode(r.code)&&!norm(reviewResolutions[r.id]?.reason))add('UNRESOLVED_SOURCE_REVIEW',{reviewId:r.id,address:r.address});
     v.publishable=v.issues.every(i=>i.severity!=='error');return v;
   }
-  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,isIbc,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
+  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,repairDatedRoomPlan,isIbc,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=SwiftTimetable;

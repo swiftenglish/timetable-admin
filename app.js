@@ -645,13 +645,15 @@ $('panel').onchange=e=>{let x=e.target,d=x.dataset;if(x.id==='reviewFilter'){rev
   $('workspace').before(toolbar);
   const signOut=document.createElement('button');signOut.id='signOut';signOut.textContent='Sign out';signOut.onclick=()=>{if(dirty()||locked()||saveError){alert('Save your draft or export a backup before signing out.');return;}globalThis.SWIFT_SIGNOUT()};$('managementItems').append(signOut);
   $('noticeText').before(toolbar);
-  $('managementItems').insertAdjacentHTML('beforeend','<hr><button id="serverImport">Import timetable</button><button id="serverSync">Sync now</button><div id="serverSyncInfo" class="subtle" style="padding:6px 11px;white-space:pre-wrap"></div><button id="serverHistory">Version history</button><button id="serverReload">Reload draft</button><button id="serverUndoImport" class="danger">Reset imported week</button><div id="serverRevisionInfo" class="subtle" style="padding:6px 11px"></div>');
+  $('managementItems').insertAdjacentHTML('beforeend','<hr><button id="serverImport">Import timetable</button><button id="serverSync">Sync now</button><button id="serverRepairRooms">Repair room assignments</button><div id="serverSyncInfo" class="subtle" style="padding:6px 11px;white-space:pre-wrap"></div><button id="serverHistory">Version history</button><button id="serverReload">Reload draft</button><button id="serverUndoImport" class="danger">Reset imported week</button><div id="serverRevisionInfo" class="subtle" style="padding:6px 11px"></div>');
   const overlay=document.createElement('div');overlay.style.cssText='position:fixed;inset:0;z-index:9999;background:#f4f7f9;color:#16364b;display:grid;place-items:center;padding:24px';overlay.innerHTML='<div style="max-width:520px"><h2>Connecting to private timetable…</h2><p id="connectionError">Checking Google identity and loading the shared draft.</p></div>';document.body.append(overlay);
   function update(){if(!ready)return;const es=lang==='es',pending=dirty(),blocked=locked(),conflict=saveError?.conflict;
     const status=busy?(es?'Procesando…':'Working…'):saving?(es?'Guardando…':'Saving…'):saveError?(conflict?(es?'Cambios en otro dispositivo':'Draft changed elsewhere'):(!pending?(es?'Comprobar guardado':'Check save status'):(es?'Guardado pendiente':'Not saved'))):pending?(es?'Cambios sin guardar':'Unsaved changes'):(es?'Guardado':'Saved');
     const el=$('serverRevision');el.textContent=status;el.style.color=saveError?'#a12930':pending||saving||busy?'#795218':'#24714c';el.title=(saveError?.message||'Saved automatically after 2 seconds of inactivity.')+' · Revision '+revision+(savedAt?' · '+savedAt:'');
     $('serverRevisionInfo').textContent=(es?'Revisión ':'Revision ')+revision;
     $('serverSync').disabled=blocked||pending||!!saveError;
+    $('serverRepairRooms').disabled=blocked||pending||!!saveError||published||!!current().published||!current().importResult;
+    $('serverRepairRooms').textContent=es?'Reparar asignaciones de aula':'Repair room assignments';
     $('serverSync').textContent=es?'Sincronizar ahora':'Sync now';
     $('serverSyncInfo').textContent=syncStatus?.at?('Sync: '+syncStatus.state+' · '+new Date(syncStatus.at).toLocaleString('en-GB',{timeZone:'Europe/Madrid'})+(syncStatus.imported?.length?'\nImported: '+syncStatus.imported.join(', '):'')+(syncStatus.alerts?.length?'\n'+syncStatus.alerts.map(x=>(x.week?x.week+': ':'')+x.message).join('\n'):'')):'Synchronisation has not run yet.';
     $('serverSave').hidden=!(pending&&!blocked&&!conflict);$('serverSave').disabled=blocked||!pending||!!conflict;$('serverSave').textContent=saveError?(es?'Reintentar':'Retry save'):(es?'Guardar ahora':'Save now');
@@ -699,6 +701,29 @@ $('panel').onchange=e=>{let x=e.target,d=x.dataset;if(x.id==='reviewFilter'){rev
   $('saveReload').onclick=()=>$('serverReload').click();
   $('serverReload').onclick=()=>{if((dirty()||saveError)&&!confirm('Discard unsaved shared changes and load the latest server revision? Export a JSON backup first if needed.'))return;action(async()=>{const r=await rpc('getPilot');sources=r.sources;adopt(r);toast('Shared draft reloaded.')})};
   $('serverSync').onclick=()=>{if(!ready||locked()||dirty()||saveError)return;action(async()=>{const viewWeek=state.week,viewLang=state.lang;const result=await rpc('syncNow');const r=await rpc('getPilot');sources=r.sources;r.state.week=viewWeek;r.state.lang=viewLang;adopt(r);toast(result.state==='busy'?'Synchronisation already running.':result.state==='error'?'Synchronisation failed; see Manage.':result.imported.length+' new week(s) imported. See Manage for status.')})};
+  $('serverRepairRooms').onclick=()=>{
+    if(!ready||locked()||dirty()||saveError||published||current().published||!current().importResult)return;
+    const week=state.week;
+    action(async()=>{
+      const result=await rpc('recoverSourcePreview',revision,week);
+      if(result.revision!==revision||state.week!==week||dirty())throw Error('Draft changed. Reload before repair.');
+      const plan=result.roomPlan||[];
+      if(!plan.length){toast(lang==='es'?'No hay asignaciones verificadas para reparar.':'No verified room assignments to repair.');return;}
+      if(!confirm((lang==='es'?'Reparar ':'Repair ')+plan.length+(lang==='es'?' asignaciones verificadas con el horario original?':' room assignments verified against the original timetable?')+'\n'+plan.map(p=>{const l=current().lessons.find(x=>x.id===p.lessonId);return (l?.label||'')+' · '+p.date+' '+time(p.startMinutes)+' · Room '+p.roomId.slice(5)}).join('\n')))return;
+      change(()=>{
+        const w=current();
+        for(const p of plan){
+          const l=w.lessons.find(x=>x.id===p.lessonId);
+          if(!l||l.sourceCandidateId!==p.candidateId||l.roomId||l.delivery||l.approved||l.status!=='unresolved')throw Error('Room repair no longer matches the draft.');
+          l.delivery='onsite';l.roomId=p.roomId;l.offsiteLocationId=null;
+          for(const id of p.reviewIds)w.reviewResolutions[id]={reason:p.reason};
+        }
+        const ids=new Set(plan.map(p=>p.candidateId));
+        E.acceptCleanImport({...w,importResult:{...w.importResult,candidates:w.importResult.candidates.filter(c=>ids.has(c.id))}},state.teachers,livePalette);
+      });
+      toast(plan.length+(lang==='es'?' asignaciones reparadas.':' room assignments repaired. Changes autosave.'));
+    });
+  };
   function updateSourcePicker(){
     const available=sources.find(s=>s.week===$('sourceWeek').value&&!weekHasContent(state.weeks[s.week]));
     $('importSourceButton').disabled=!available||locked()||dirty()||!!saveError||published;
