@@ -142,7 +142,7 @@ var SwiftTimetable = (() => {
     for(const r of w.importResult.review)if(r.candidateId===c.id)w.reviewResolutions[r.id]={reason:scopedArtifactReason};
     return true;
   }
-  function teacherOptional(l){return l.type==='activity'&&(l.ignored===true||l.activity==='Pre-test'||l.delivery==='onsite'&&/^(?:pre\s*-?\s*test|room reservation)$/i.test(norm(l.label)));}
+  function teacherOptional(l){return !isLevelTest(l.label)&&l.type==='activity'&&(l.ignored===true||l.activity==='Pre-test'||l.delivery==='onsite'&&/^(?:pre\s*-?\s*test|room reservation)$/i.test(norm(l.label)));}
   // Reuse only against the exact weekday/room header structure and grid bounds.
   function layoutKey(l){return l&&Array.isArray(l.cols)?JSON.stringify([l.headerRow,l.startRow,l.lastRow,l.startMinutes,l.cols.map(c=>[c.col,c.day,c.room??null])]):null;}
   // Confirmed Swift English convention: the blank Friday heading immediately after Room 11 is Room 12.
@@ -482,7 +482,7 @@ var SwiftTimetable = (() => {
       if(l.delivery==='onsite'&&(!ROOM_IDS.includes(l.roomId)||knownRoomIds&&!knownRoomIds.includes(l.roomId)))add('error','MISSING_OR_UNKNOWN_ROOM',[l.id]);
       if(l.delivery==='external'&&(!norm(l.offsiteLocationId)||knownOffsiteLocationIds&&!knownOffsiteLocationIds.includes(l.offsiteLocationId)))add('error','MISSING_OR_UNKNOWN_OFFSITE_LOCATION',[l.id]);
       if(l.delivery==='external'&&l.roomId)add('error','OFFSITE_HAS_PHYSICAL_ROOM',[l.id]);
-      if(!['group','individual','activity'].includes(l.type))add('error','UNRESOLVED_ACTIVITY_TYPE',[l.id]);
+      if(!['group','individual','activity'].includes(l.type)||isLevelTest(l.label)&&l.type!=='activity')add('error','UNRESOLVED_ACTIVITY_TYPE',[l.id]);
       if(l.type==='group'&&!l.groupId)add('error','UNRESOLVED_GROUP_ID',[l.id]);
       if(holidays.includes(l.date)&&!norm(overrides[l.id]?.holidayReason))add('error','HOLIDAY_EXCEPTION_REQUIRED',[l.id]);
       for(const a of absences)if(a.teacherId===l.teacherId&&intersects(a,l))add('error','TEACHER_ABSENT',[l.id]);
@@ -559,6 +559,6 @@ var SwiftTimetable = (() => {
     for(const r of result.review)if(!annotationReviewCode(r.code)&&!norm(reviewResolutions[r.id]?.reason))add('UNRESOLVED_SOURCE_REVIEW',{reviewId:r.id,address:r.address});
     v.publishable=v.issues.every(i=>i.severity!=='error');return v;
   }
-  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,repairDatedRoomPlan,isIbc,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
+  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,repairDatedRoomPlan,isIbc,isLevelTest,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=SwiftTimetable;
