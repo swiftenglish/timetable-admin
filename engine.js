@@ -18,7 +18,7 @@ var SwiftSourceRules = (() => {
   function isClassCode_(cell) {
     const s = String(cell || '').trim().replace(/\s+/g, ' ').toUpperCase();
     if (!s) return false;
-    if (/^(?:LT|LEVEL TEST|MOO RE)$/.test(s)) return true;
+    if (/^(?:LT|LEVEL TEST|MOO RE|PRE\s*-?\s*TEST)$/.test(s)) return true;
     if (/^[1-9]\d{2}(?=$|[\s+.-])/.test(s)) return true;
     if (/^(?:[ABC][12]|K\d{1,2})\+?(?=$|[\s.-])/.test(s)) return true;
     return CLASS_PREFIXES.some(prefix => s === prefix || (s.startsWith(prefix) && /^[\s+.-]/.test(s.slice(prefix.length))));
@@ -62,6 +62,7 @@ var SwiftTimetable = (() => {
   const isIbc = rules.isIbc;
   const isExamReminder = s => /^(?:exam|examen)\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/i.test(norm(s));
   const isLevelTest=s=>/^(?:LT|LEVEL TEST)$/i.test(norm(s));
+  const isPreTest=s=>/^PRE\s*-?\s*TEST$/i.test(norm(s));
   const isMooRe=s=>/^MOO RE$/i.test(norm(s));
   const isFixedTeachingActivity=s=>isLevelTest(s)||isMooRe(s);
   const levelTestReason='Academy-confirmed LT means Level Test: teaching activity. Source retained.';
@@ -73,7 +74,7 @@ var SwiftTimetable = (() => {
     if(m) return {type:'individual',classSizeCode:m[1],individualLabel:m[2]||null};
     // An exam date inside a coloured block is a reminder, not a new lesson.
     if(/^(?:exam|examen)\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?$/i.test(s))return null;
-    if(isFixedTeachingActivity(s)||isIbc(s)||/^(?:DOM\b|DOM\.|PRE\s*TEST|EXAM)\b/i.test(s))return {type:'activity'};
+    if(isFixedTeachingActivity(s)||isIbc(s)||/^(?:DOM\b|DOM\.|PRE\s*-?\s*TEST|EXAM)\b/i.test(s))return {type:'activity'};
     return null;
   }
   const a1 = (r,c) => {let n=c+1,s='';while(n){n--;s=String.fromCharCode(65+n%26)+s;n=Math.floor(n/26);}return s+(r+1);};
@@ -145,7 +146,7 @@ var SwiftTimetable = (() => {
     for(const r of w.importResult.review)if(r.candidateId===c.id)w.reviewResolutions[r.id]={reason:scopedArtifactReason};
     return true;
   }
-  function teacherOptional(l){return !isFixedTeachingActivity(l.label)&&l.type==='activity'&&(l.ignored===true||l.activity==='Pre-test'||l.delivery==='onsite'&&/^(?:pre\s*-?\s*test|room reservation)$/i.test(norm(l.label)));}
+  function teacherOptional(l){return !isFixedTeachingActivity(l.label)&&l.activity!=='Level Test'&&l.type==='activity'&&(l.ignored===true||l.activity==='Pre-test'||l.delivery==='onsite'&&/^(?:pre\s*-?\s*test|room reservation)$/i.test(norm(l.label)));}
   // Reuse only against the exact weekday/room header structure and grid bounds.
   function layoutKey(l){return l&&Array.isArray(l.cols)?JSON.stringify([l.headerRow,l.startRow,l.lastRow,l.startMinutes,l.cols.map(c=>[c.col,c.day,c.room??null])]):null;}
   // Confirmed Swift English convention: the blank Friday heading immediately after Room 11 is Room 12.
@@ -562,6 +563,6 @@ var SwiftTimetable = (() => {
     for(const r of result.review)if(!annotationReviewCode(r.code)&&!norm(reviewResolutions[r.id]?.reason))add('UNRESOLVED_SOURCE_REVIEW',{reviewId:r.id,address:r.address});
     v.publishable=v.issues.every(i=>i.severity!=='error');return v;
   }
-  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,repairDatedRoomPlan,isIbc,isLevelTest,isFixedTeachingActivity,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
+  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,repairDatedRoomPlan,isIbc,isLevelTest,isPreTest,isFixedTeachingActivity,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=SwiftTimetable;
