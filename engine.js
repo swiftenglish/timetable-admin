@@ -605,7 +605,10 @@ var SwiftTimetable = (() => {
   }
   function blankPreStartReview(r,result){
     const p=sourceReviewPosition(r,result);
-    return !!p&&!r.candidateId&&r.code==='PRE_START_ROW_REVIEW'&&p.headed&&p.row===p.layout.clockStartRow&&blankSourceCell(r.raw)&&/^#[0-9a-f]{6}$/.test(colour(r.raw));
+    // PRE_START_ROW_REVIEW is generated only for recognised teaching columns,
+    // including explicit and automatically mapped offsite columns that do not
+    // appear in the raw weekday headings. The verified row is not a lesson slot.
+    return !!p&&!r.candidateId&&r.code==='PRE_START_ROW_REVIEW'&&p.row===p.layout.clockStartRow&&blankSourceCell(r.raw)&&/^#[0-9a-f]{6}$/.test(colour(r.raw));
   }
   function safeMarker(value){
     const x=norm(value);
