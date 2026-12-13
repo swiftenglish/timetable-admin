@@ -541,18 +541,76 @@ var SwiftTimetable = (() => {
     const counts=new Map();for(const c of next.candidates.filter(eligible)){const k=key(c);counts.set(k,(counts.get(k)||0)+1);}
     return next.candidates.filter(c=>eligible(c)&&map.get(key(c))?.length===1&&counts.get(key(c))===1).map(c=>({previousId:map.get(key(c))[0].id,nextId:c.id,confidence:'candidate',approved:false}));
   }
+  // Pale green is a source status, not an active allocation. Preserve original
+  // evidence and never exempt manually scheduled or omitted source records.
+  function greenPendingCandidate(c,lessons,dispositions={}){
+    if(!c||!rules.isUncertain(c.sourceColour))return null;
+    const d=dispositions[c.id];
+    if(d&&(d.action!=='accepted'||!norm(d.reason)))return null;
+    const linked=lessons.filter(l=>l.sourceCandidateId===c.id);
+    if(linked.length!==1)return null;
+    const l=linked[0];
+    return l.status==='unresolved'&&!l.approved&&validDate(l.date)&&validTime(l)&&l.date===c.date&&l.startMinutes===c.startMinutes&&l.endMinutes===c.endMinutes&&l.label===(c.label||'(unclassified)')?l:null;
+  }
+  const greenAdvisoryFlags=new Set(['CANCELLATION_STATUS_REVIEW','UNRESOLVED_TEACHER_OR_STATUS','ROOM_MAPPING','UNCLASSIFIED','MISSING_INDIVIDUAL_LABEL','BLANK_BLOCK','LEADING_CELLS','HOLIDAY_REVIEW','SPECIAL_ACTIVITY_REVIEW']);
+  function sourceStatusAdvisory(r,result,lessons,dispositions={}){
+    if(!r)return false;
+    if(!r.candidateId)return r.code==='UNMAPPED_SOURCE_CELL'&&rules.isUncertain(r.raw?.colour);
+    return greenAdvisoryFlags.has(r.code)&&!!greenPendingCandidate(result?.candidates.find(c=>c.id===r.candidateId),lessons,dispositions);
+  }
+  // Exact, affirmative evidence only, from the same imported green block.
+  // A bare date or free-text note is not a cancellation.
+  function explicitGreenCancellation(c){
+    if(!rules.isUncertain(c?.sourceColour)||!validDate(c.date)||!norm(c.label))return false;
+    const day=Number(c.date.slice(8)),month=Number(c.date.slice(5,7)),year=Number(c.date.slice(0,4));
+    const values=[...(c.annotations||[]).map(a=>a.text),...(c.source?.cells||[]).filter(x=>rules.isUncertain(x.colour)&&text(x)!==norm(c.label)).map(text)];
+    return values.some(value=>{
+      const x=norm(value).replace(/^\(\s*|\s*\)$/g,'');
+      if(/^(?:cancelled|canceled|cancelad[ao]|no hay clase|no class)$/i.test(x))return true;
+      let m=x.match(/^no\s+(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?$/i);
+      if(m)return Number(m[1])===day&&Number(m[2])===month&&(!m[3]||Number(m[3])===year);
+      m=x.match(/^no\s+hasta\s+(?:el\s+)?(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?$/i);
+      if(m){let y=m[3]?Number(m[3]):year;if(!m[3]&&month===12&&Number(m[2])===1)y++;const date=String(y)+'-'+String(m[2]).padStart(2,'0')+'-'+String(m[1]).padStart(2,'0');return validDate(date)&&date>c.date&&Date.parse(date)-Date.parse(c.date)<=90*86400000;}
+      m=x.match(/^dic(?:iembre)?\.?\s+s[oó]lo\s+(\d{1,2}(?:\s*(?:,|y)\s*\d{1,2})*)$/i);
+      if(m&&month===12){const days=m[1].match(/\d+/g).map(Number);return days.every(d=>d>=1&&d<=31)&&!days.includes(day);}
+      return false;
+    });
+  }
+  function applyGreenCancellations(w){
+    if(!w?.importResult||w.published)return 0;
+    let count=0;
+    for(const c of w.importResult.candidates){
+      if(w.dispositions[c.id]||!explicitGreenCancellation(c))continue;
+      const l=greenPendingCandidate(c,w.lessons,w.dispositions);
+      if(!l||['delivery','roomId','offsiteLocationId'].some(k=>(l[k]??null)!==(c[k]??null))||l.teacherId||l.type!==c.type)continue;
+      const notes=[...(c.annotations||[]).map(a=>a.text),...(c.source?.cells||[]).filter(a=>a.note).map(a=>a.address+': '+a.note)].join('\n');
+      if(String(l.notes||'')!==notes)continue;
+      l.status='cancelled';l.approved=true;
+      const reason='Pale-green source block has an explicit cancellation for this date. Original source retained.';
+      w.dispositions[c.id]={action:'accepted',reason};
+      for(const r of w.importResult.review)if(r.candidateId===c.id&&greenAdvisoryFlags.has(r.code)&&!norm(w.reviewResolutions[r.id]?.reason))w.reviewResolutions[r.id]={reason};
+      count++;
+    }
+    return count;
+  }
+  function snapshotLessons(w){
+    const pending=new Set((w.importResult?.candidates||[]).map(c=>greenPendingCandidate(c,w.lessons,w.dispositions)?.id).filter(Boolean));
+    return w.lessons.filter(l=>!pending.has(l.id));
+  }
   // A separate import gate prevents publication by dropping troublesome source records.
   // Each source candidate must become one or more validated lessons or be explicitly
   // dismissed with a reason; every review entry needs a recorded resolution.
   function validateImport(result,lessons,{dispositions={},reviewResolutions={},...settings}={}){
     if(!result||!Array.isArray(result.candidates)||!Array.isArray(result.review))throw new Error('Invalid import result');
     const v=validate(lessons,{...settings,holidays:[...new Set([...(result.holidays||[]),...(settings.holidays||[])])]});
+    const pending=new Set(result.candidates.map(c=>greenPendingCandidate(c,lessons,dispositions)?.id).filter(Boolean));
+    v.issues=v.issues.map(i=>i.code==='UNAPPROVED_OR_UNRESOLVED'&&i.lessonIds.length===1&&pending.has(i.lessonIds[0])?{...i,severity:'warning',code:'PALE_GREEN_PENDING'}:i);
     const add=(code,detail)=>v.issues.push({severity:'error',code,lessonIds:[],detail});
     const candidateIds=new Set(result.candidates.map(c=>c.id));
     for(const c of result.candidates){
       const d=dispositions[c.id];
       const linked=lessons.filter(l=>l.sourceCandidateId===c.id);
-      if(!d||!norm(d.reason)||!['accepted','excluded'].includes(d.action))add('UNRECONCILED_CANDIDATE',{candidateId:c.id});
+      if(!d||!norm(d.reason)||!['accepted','excluded'].includes(d.action)){if(!greenPendingCandidate(c,lessons,dispositions))add('UNRECONCILED_CANDIDATE',{candidateId:c.id});}
       else if(d.action==='accepted'&&!linked.length)add('SOURCE_LESSON_OMITTED',{candidateId:c.id});
       else if(d.action==='excluded'&&linked.length)add('EXCLUDED_CANDIDATE_HAS_LESSONS',{candidateId:c.id});
     }
@@ -560,9 +618,9 @@ var SwiftTimetable = (() => {
       if(l.sourceCandidateId&&!candidateIds.has(l.sourceCandidateId))add('UNKNOWN_SOURCE_CANDIDATE',{lessonId:l.id});
       if(!validDate(l.date)||l.date<dateAt(result.weekStart,0)||l.date>dateAt(result.weekStart,6))add('LESSON_OUTSIDE_IMPORT_WEEK',{lessonId:l.id});
     }
-    for(const r of result.review)if(!annotationReviewCode(r.code)&&!norm(reviewResolutions[r.id]?.reason))add('UNRESOLVED_SOURCE_REVIEW',{reviewId:r.id,address:r.address});
+    for(const r of result.review)if(!annotationReviewCode(r.code)&&!norm(reviewResolutions[r.id]?.reason)){if(sourceStatusAdvisory(r,result,lessons,dispositions)){if(!r.candidateId)v.issues.push({severity:'warning',code:'PALE_GREEN_SOURCE_ADVISORY',lessonIds:[],detail:{reviewId:r.id,address:r.address}});}else add('UNRESOLVED_SOURCE_REVIEW',{reviewId:r.id,address:r.address});}
     v.publishable=v.issues.every(i=>i.severity!=='error');return v;
   }
-  return {ROOM_IDS,sourceRules:rules,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,repairDatedRoomPlan,isIbc,isLevelTest,isPreTest,isFixedTeachingActivity,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
+  return {ROOM_IDS,sourceRules:rules,greenPendingCandidate,sourceStatusAdvisory,explicitGreenCancellation,applyGreenCancellations,snapshotLessons,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,repairDatedRoomPlan,isIbc,isLevelTest,isPreTest,isFixedTeachingActivity,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=SwiftTimetable;
