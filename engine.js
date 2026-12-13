@@ -593,6 +593,50 @@ var SwiftTimetable = (() => {
     }
     return count;
   }
+  // Context-specific rules operate on immutable evidence. No inference from
+  // a column letter, arbitrary regular expression, or teacher colour alone.
+  const blankSourceCell=x=>!!x&&!text(x)&&!norm(x.note)&&!norm(x.formula);
+  function sourceReviewPosition(r,result){
+    const l=result?.layout,m=/^([A-Z]+)(\d+)$/.exec(String(r?.address||''));
+    if(!m||!l||!Array.isArray(l.cols)||!Array.isArray(l.clockCols)||!Number.isInteger(l.clockStartRow)||l.startRow!==l.clockStartRow+1||!Number.isInteger(l.lastRow)||l.lastRow<l.startRow)return null;
+    const col=columnNumber(m[1])-1,row=Number(m[2])-1;
+    if(col<0||col>=500||row<0||l.clockCols.some(c=>col===c||col===c+1))return null;
+    return {col,row,layout:l,headed:l.cols.some(c=>c.col===col)};
+  }
+  function blankPreStartReview(r,result){
+    const p=sourceReviewPosition(r,result);
+    return !!p&&!r.candidateId&&r.code==='PRE_START_ROW_REVIEW'&&p.headed&&p.row===p.layout.clockStartRow&&blankSourceCell(r.raw)&&/^#[0-9a-f]{6}$/.test(colour(r.raw));
+  }
+  function safeMarker(value){
+    const x=norm(value);
+    return x.length>0&&x.length<=80&&/^[\p{L}][\p{L}\s.,/&()\-]*$/u.test(x)&&!rules.isClassCode(x)&&!classify(x)&&!rules.isOnlineMarker(x)&&!isExamReminder(x);
+  }
+  function rememberableSourceRule(r,result){
+    const p=sourceReviewPosition(r,result),x=r?.raw;
+    if(!p||r.candidateId||r.code!=='UNMAPPED_SOURCE_CELL'||p.headed||p.row<p.layout.startRow||p.row>p.layout.lastRow||!x||norm(x.note)||norm(x.formula)||!safeMarker(text(x))||rules.isUncertain(colour(x))||!/^#[0-9a-f]{6}$/.test(colour(x)))return null;
+    return {kind:'unheaded-marker',text:text(x),colour:colour(x)};
+  }
+  function validImportRules(rows){
+    return Array.isArray(rows)&&rows.length<=50&&rows.every(r=>r&&Object.keys(r).every(k=>['id','kind','text','colour','reason','enabled'].includes(k))&&typeof r.id==='string'&&/^[a-zA-Z0-9_-]{1,80}$/.test(r.id)&&r.kind==='unheaded-marker'&&typeof r.text==='string'&&norm(r.text)===r.text&&safeMarker(r.text)&&typeof r.colour==='string'&&/^#[0-9a-f]{6}$/.test(r.colour)&&!rules.isUncertain(r.colour)&&typeof r.reason==='string'&&!!norm(r.reason)&&r.reason.length<=240&&typeof r.enabled==='boolean')&&new Set(rows.map(r=>r.id)).size===rows.length&&new Set(rows.map(r=>JSON.stringify([r.kind,r.text,r.colour]))).size===rows.length;
+  }
+  function sourceAutomationReason(r,result,remembered=[]){
+    if(blankPreStartReview(r,result))return 'Import rule PRESTART-BLANK: verified empty formatting-only cell on the clock header row; source retained.';
+    const key=rememberableSourceRule(r,result);
+    if(!key||!validImportRules(remembered))return null;
+    const matched=remembered.find(rule=>rule.enabled&&rule.kind===key.kind&&rule.text===key.text&&rule.colour===key.colour);
+    return matched?'Import rule '+matched.id+': '+matched.reason+' (exact unheaded marker and colour; source retained).':null;
+  }
+  function applySourceAutomation(w,remembered=[]){
+    const stats={cancelled:0,sourceChecks:0};
+    if(!w?.importResult||w.published)return stats;
+    stats.cancelled=applyGreenCancellations(w);
+    for(const r of w.importResult.review){
+      if(norm(w.reviewResolutions[r.id]?.reason))continue;
+      const reason=sourceAutomationReason(r,w.importResult,remembered);
+      if(reason){w.reviewResolutions[r.id]={reason};stats.sourceChecks++;}
+    }
+    return stats;
+  }
   function snapshotLessons(w){
     const pending=new Set((w.importResult?.candidates||[]).map(c=>greenPendingCandidate(c,w.lessons,w.dispositions)?.id).filter(Boolean));
     return w.lessons.filter(l=>!pending.has(l.id));
@@ -621,6 +665,6 @@ var SwiftTimetable = (() => {
     for(const r of result.review)if(!annotationReviewCode(r.code)&&!norm(reviewResolutions[r.id]?.reason)){if(sourceStatusAdvisory(r,result,lessons,dispositions)){if(!r.candidateId)v.issues.push({severity:'warning',code:'PALE_GREEN_SOURCE_ADVISORY',lessonIds:[],detail:{reviewId:r.id,address:r.address}});}else add('UNRESOLVED_SOURCE_REVIEW',{reviewId:r.id,address:r.address});}
     v.publishable=v.issues.every(i=>i.severity!=='error');return v;
   }
-  return {ROOM_IDS,sourceRules:rules,greenPendingCandidate,sourceStatusAdvisory,explicitGreenCancellation,applyGreenCancellations,snapshotLessons,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,repairDatedRoomPlan,isIbc,isLevelTest,isPreTest,isFixedTeachingActivity,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
+  return {ROOM_IDS,sourceRules:rules,blankPreStartReview,rememberableSourceRule,validImportRules,sourceAutomationReason,applySourceAutomation,greenPendingCandidate,sourceStatusAdvisory,explicitGreenCancellation,applyGreenCancellations,snapshotLessons,acceptCleanImport,reconcileExistingImport,recoverMissingSourcePlan,repairDatedRoomPlan,isIbc,isLevelTest,isPreTest,isFixedTeachingActivity,pendingCorrectionPlan,applyPendingCorrections,layoutKey,fridayRoom12Column,columnNumber,validMapping,annotationKind,annotationReviewCode,informationalCandidate,colourRule,confirmedRoomArtifact,excludeConfirmedRoomArtifact,teacherOptional,classify,layout,migrate,validate,validateImport,workload,recurrence,intersects,validDate};
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=SwiftTimetable;
